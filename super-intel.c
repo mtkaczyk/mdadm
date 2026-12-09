@@ -4581,6 +4581,56 @@ int check_mpb_migr_compatibility(struct intel_super *super)
 	return 0;
 }
 
+/**
+ * imsm_mpb_layout_is_valid() - check that on-disk counters fit in the MPB.
+ * @mpb: &imsm_super pointer, checksum already verified.
+ *
+ * The disk table, every raid device (with all its maps) and the BBM log are
+ * located using counters read from the disk. Verify that none of them reaches
+ * beyond mpb_size, so later parsing does not leave the buffer.
+ *
+ * Return: true if layout fits in mpb_size, false otherwise.
+ */
+static bool imsm_mpb_layout_is_valid(struct imsm_super *mpb)
+{
+	size_t mpb_size = __le32_to_cpu(mpb->mpb_size);
+	size_t offset = (void *)&mpb->disk[mpb->num_disks] - (void *)mpb;
+	int i;
+
+	for (i = 0; i < mpb->num_raid_devs; i++) {
+		struct imsm_dev *dev = (void *)mpb + offset;
+		struct imsm_map *map;
+		size_t size;
+
+		/* num_members of the first map must be in the buffer */
+		if (offset + sizeof(*dev) > mpb_size)
+			return false;
+
+		map = &dev->vol.map[0];
+		size = sizeof(*dev) - sizeof(*map) + sizeof_imsm_map(map);
+
+		if (dev->vol.migr_state) {
+			/* same for the second map */
+			if (offset + size + sizeof(*map) > mpb_size)
+				return false;
+
+			map = (void *)dev + size;
+			size += sizeof_imsm_map(map);
+		}
+
+		if (offset + size > mpb_size)
+			return false;
+
+		offset += size;
+	}
+
+	if (offset > mpb_size ||
+	    __le32_to_cpu(mpb->bbm_log_size) > mpb_size - offset)
+		return false;
+
+	return true;
+}
+
 static void __free_imsm(struct intel_super *super, int free_disks);
 
 /* load_imsm_mpb - read matrix metadata
@@ -4685,7 +4735,7 @@ static int load_imsm_mpb(int fd, struct intel_super *super, char *devname)
 			return 2;
 		}
 
-		return 0;
+		goto validate;
 	}
 
 	/* read the extended mpb */
@@ -4711,6 +4761,13 @@ static int load_imsm_mpb(int fd, struct intel_super *super, char *devname)
 			       check_sum, __le32_to_cpu(super->anchor->check_sum),
 			       devname);
 		return 3;
+	}
+
+validate:
+	if (!imsm_mpb_layout_is_valid(super->anchor)) {
+		if (devname)
+			pr_err("IMSM metadata on %s is corrupted\n", devname);
+		return 2;
 	}
 
 	return 0;
